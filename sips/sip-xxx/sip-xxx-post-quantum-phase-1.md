@@ -55,25 +55,27 @@ We chose ML-DSA for its standardization in [FIPS 204] and widespread
 adoption, including transaction signing on [NEAR] and signature
 verification in smart contracts on [Stellar].
 
-| Algorithm | Phase 1 | Classical strength (bits) | Reason |
-| --------- | ------- | ------------------------: | ------ |
-| ML-DSA-44 | Included | 128 | Has the smallest keys and signatures in the family and offers comparable classical security to ECDSA over secp256k1. |
-| ML-DSA-65 | Included | 192 | Offers a larger security margin for users willing to pay for larger transactions. |
-| ML-DSA-87 | Deferred | 256 | ML-DSA-65 meets Phase 1's security needs. The extra margin does not justify the storage and verification costs of 4,627-byte signatures. |
-| Falcon (FN-DSA) | Deferred | [128, 256][FN-DSA strength] | Keys and signatures are compact, but their encodings may change before [NIST finalizes FIPS 206][Falcon]. Stacks would have to keep supporting the earlier format. |
-| SLH-DSA | Deferred | 128, 192, 256 | The smallest [FIPS 205] signature is 7,856 bytes. A future SIP could add this hash-based alternative if concerns arise about lattice security. |
-| Isogeny signatures (SQIsign) | Deferred | [128, 192, 256][SQIsign strength] | SQIsign has compact keys and signatures and is still under review in [NIST's third round][Round 3]. |
-| Multivariate signatures (MAYO) | Deferred | [128, 192, 256][MAYO strength] | MAYO has compact signatures and is still under review in [NIST's third round][Round 3]. |
+| Algorithm | Phase 1 | Classical strength (bits) | Signature size (bytes) | Reason |
+| --------- | ------- | ------------------------: | ---------------------: | ------ |
+| ML-DSA-44 | Included | 128 | 2,420 | Has the smallest keys and signatures in the family and offers comparable classical security to ECDSA over secp256k1. |
+| ML-DSA-65 | Included | 192 | 3,309 | Offers a larger security margin for users willing to pay for larger transactions. |
+| ML-DSA-87 | Deferred | 256 | 4,627 | ML-DSA-65 meets Phase 1's security needs. The extra margin does not justify the storage and verification costs. |
+| Falcon (FN-DSA) | Deferred | [128, 256][FN-DSA strength] | [666 or 1,280][Falcon sizes] | Keys and signatures are compact, but their encodings may change before [NIST finalizes FIPS 206][Falcon]. Stacks would have to keep supporting the earlier format. |
+| SLH-DSA | Deferred | 128, 192, 256 | [7,856–49,856][FIPS 205] | Signatures are large. A future SIP could add this hash-based alternative if concerns arise about lattice security. |
+| Isogeny signatures (SQIsign) | Deferred | [128, 192, 256][SQIsign strength] | [200–406][SQIsign strength] | SQIsign has compact keys and signatures and is still under review in [NIST's third round][Round 3]. |
+| Multivariate signatures (MAYO) | Deferred | [128, 192, 256][MAYO strength] | [239–964][MAYO strength] | MAYO has compact signatures and is still under review in [NIST's third round][Round 3]. |
 
-[Classical security strength][security] varies by parameter set. For
-schemes still under review, the values are design targets.
+[Classical security strength][security] and signature size vary by parameter
+set. For schemes still under review, the strengths are design targets and
+the sizes may change. Falcon sizes include padding.
 
 [FIPS 204]: https://doi.org/10.6028/NIST.FIPS.204
 [NEAR]: https://github.com/near/NEPs/blob/master/neps/nep-0645.md
 [Stellar]: https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide
 [security]: https://doi.org/10.6028/NIST.IR.8547
 [FN-DSA strength]: https://csrc.nist.gov/csrc/media/Presentations/2024/panel-nccoe-interoperability-and-performance/images-media/panel-nccoe-interoperability-pqc2024.pdf#page=9
-[SQIsign strength]: https://sqisign.org/spec/sqisign-20250707.pdf#page=47
+[SQIsign strength]: https://sqisign.org/
+[Falcon sizes]: https://falcon-sign.info/falcon.pdf#page=51
 [MAYO strength]: https://pqmayo.org/params-times/
 [Falcon]: https://csrc.nist.gov/projects/post-quantum-cryptography
 [FIPS 205]: https://doi.org/10.6028/NIST.FIPS.205
@@ -145,20 +147,23 @@ enum SignatureAlgorithm {
 }
 ```
 
-### Signature algorithms
+### Key and signature encodings
 
-Each algorithm has a permanent identifier. Sizes below are in bytes,
-before hexadecimal encoding of the public key.
+Each algorithm has a permanent identifier.
 
-| Algorithm | Identifier | Public key | Signature |
-| --------- | ---------- | ---------: | --------: |
-| ML-DSA-44 | `ml-dsa-44` | 1,312 | 2,420 |
-| ML-DSA-65 | `ml-dsa-65` | 1,952 | 3,309 |
-| ECDSA over secp256k1 | `secp256k1-ecdsa` | 33 | 65 |
+| Algorithm | Identifier |
+| --------- | ---------- |
+| ML-DSA-44 | `ml-dsa-44` |
+| ML-DSA-65 | `ml-dsa-65` |
+| ECDSA over secp256k1 | `secp256k1-ecdsa` |
 
-ML-DSA public keys MUST use the output of `pkEncode` from FIPS 204 for
-the selected parameter set. ECDSA public keys MUST use the compressed
-encoding defined in [SIP-005](../sip-005/sip-005-blocks-and-transactions.md).
+- **ML-DSA** public keys MUST use `pkEncode` from [FIPS 204]. Use
+  `ML-DSA.Sign` and `ML-DSA.Verify` with the indicated parameter set,
+  `presign-sighash` as the message, and an empty context.
+- **ECDSA** public keys MUST use the compressed encoding defined in
+  [SIP-005](../sip-005/sip-005-blocks-and-transactions.md). Sign
+  `presign-sighash` directly. The recoverable signature MUST recover
+  the indexed public key.
 
 ### Policy validation
 
@@ -175,13 +180,13 @@ sums the weights of the keys with valid signatures over the same message.
 The policy is satisfied if the sum meets or exceeds the threshold. The
 verifier MUST count each key at most once and reject any arithmetic overflow.
 
-For example, consider a policy with two ECDSA keys of weight 1 each and
-one ML-DSA-44 key of weight 2.
+For example, consider a policy with two classical keys of weight 1 each
+and one post-quantum key of weight 2.
 
 | Threshold | Valid policy? | Signatures required                        |
 | --------- | ------------- | ------------------------------------------ |
-| 2         | No            | The two ECDSA keys alone would suffice.    |
-| 3         | Yes           | The ML-DSA-44 key and either ECDSA key.    |
+| 2         | No            | The two classical keys alone suffice.      |
+| 3         | Yes           | The post-quantum key and either other key. |
 | 4         | Yes           | All three keys.                            |
 
 ### Canonical serialization
@@ -215,17 +220,26 @@ restrict the use of an algorithm, but serializers MUST retain its entries
 and their original encoding. Verifiers MUST reject noncanonical encodings
 and policies containing unknown algorithms.
 
+### Policy hash
+
+Hash mode `0x08` reuses [SHAKE256](https://doi.org/10.6028/NIST.FIPS.202)
+from ML-DSA to produce 20 bytes in one step, avoiding the two hash
+functions required by the legacy `RIPEMD160(SHA256(x))` construction.
+
+```text
+signer = SHAKE256(serialize(policy), 160)
+```
+
+The input is the [canonical policy serialization](#canonical-serialization).
+The output length is in bits.
+
 ### Address hash mode
 
 This SIP extends the spending conditions defined in
 [SIP-005](../sip-005/sip-005-blocks-and-transactions.md) and
 [SIP-027](../sip-027/sip-027-non-sequential-multisig-transactions.md)
-with hash mode `0x08`. The 20-byte signer field contains the Hash160 of
-the canonical policy bytes.
-
-```text
-signer = RIPEMD160(SHA256(serialize(policy)))
-```
+with hash mode `0x08`. The 20-byte signer field contains the
+[policy hash](#policy-hash).
 
 To derive the address, prepend `S` to the C32Check encoding of the signer
 using the version for the selected network.
@@ -239,19 +253,6 @@ Only hash mode `0x08` can authorize a spend from these addresses. The
 network and hash mode determine the address version. If verification
 fails, the verifier MUST reject the transaction without trying another
 hash mode.
-
-#### Address test vectors
-
-For each parameter set, generate a single public key with
-`ML-DSA.KeyGen_internal` from FIPS 204, using 32 zero bytes as the seed.
-Give the key a weight of 1 and set the threshold to 1. The seed is public,
-so these addresses are for testing only.
-
-| Field | ML-DSA-44 | ML-DSA-65 |
-| ----- | --------- | --------- |
-| Signer | `73d0c635860660bf123e9f02c50168e3598673f0` | `7aab2b1487f61cb319aa9e51c35fd8f2d0af4795` |
-| Mainnet address | `SQ1SX1HHNGR361FRJ7TFG5H81D3HNK1KKY2W4MDPQ` | `SQ1XAPARMGZV1SCRSNAF53GTZV3SD1BT7JMEFH8F5` |
-| Testnet address | `SV1SX1HHNGR361FRJ7TFG5H81D3HNK1KKY2GMHTSM` | `SV1XAPARMGZV1SCRSNAF53GTZV3SD1BT7JQZYE3SE` |
 
 ### Spending condition
 
@@ -267,7 +268,7 @@ immediately after the fee. All integers are unsigned and big-endian.
 
 Key indices start at zero in the canonical key order and MUST appear in
 strictly increasing order. The verifier MUST reject out-of-range indices,
-invalid policies, and policies whose Hash160 differs from the signer.
+invalid policies, and policies whose hash differs from the signer.
 
 As in SIP-027, all signers in a spending condition sign the same
 `presign-sighash`. To clear the condition for signing, preserve the hash
@@ -275,14 +276,9 @@ mode, signer, and policy. Set the nonce, fee, and signature count to zero
 and omit the signature entries. The SIP-005 rules for clearing the sponsor
 condition when signing as the origin still apply.
 
-- ECDSA signs the digest directly. The 65-byte recoverable signature
-  defined in SIP-005 MUST recover the indexed public key.
-- ML-DSA-44 and ML-DSA-65 sign the 32 digest bytes as the message with
-  an empty context. Use `ML-DSA.Sign` and `ML-DSA.Verify` from FIPS 204
-  with the parameter set specified by the indexed key.
-
-Each signature MUST verify against its indexed key. The combined weight
-of the signing keys MUST meet the policy threshold.
+Each signature MUST verify against its indexed key using the specified
+[key and signature encodings](#key-and-signature-encodings). The combined
+weight of the signing keys MUST meet the policy threshold.
 
 # Backwards Compatibility
 
@@ -291,6 +287,19 @@ the 20-byte hash used by Clarity principals. At activation, the network
 checks in `is-standard`, `principal-construct?`, and `principal-destruct?`
 defined in [SIP-015](../sip-015/sip-015-network-upgrade.md) recognize
 version 23 on mainnet and version 27 on testnet.
+
+# Address test vectors
+
+For each parameter set, generate a single public key with
+`ML-DSA.KeyGen_internal` from FIPS 204, using 32 zero bytes as the seed.
+Give the key a weight of 1 and set the threshold to 1. The seed is public,
+so these addresses are for testing only.
+
+| Field | ML-DSA-44 | ML-DSA-65 |
+| ----- | --------- | --------- |
+| Signer | `9993fd93a2760879e87e19e0f86dc23044f8430b` | `59f70ea4584b6185ff9529e88cab4a567cbc37b7` |
+| Mainnet address | `SQ2CS7ZCKM9V0GYF8FRCY1Y3DR8R49Y231CG456DG` | `SQ1CZE3N4B15P31FZJMMYH35B99B7SF1QPZJT96M2` |
+| Testnet address | `SV2CS7ZCKM9V0GYF8FRCY1Y3DR8R49Y231CA55QP3` | `SV1CZE3N4B15P31FZJMMYH35B99B7SF1QPW3XPYCE` |
 
 # Potential Phase 2 items
 

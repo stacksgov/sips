@@ -44,10 +44,21 @@ Stacks transactions currently use ECDSA over secp256k1. Broadcasting a
 transaction reveals the signer's public key. A sufficiently powerful
 quantum computer could then [recover the private key][security].
 
+While quantum harwware capable of these attacks may still be years away,
+the primary reason to begin migrating now is the risk of a [classical attack
+on 256-bit elliptic curves]. In their [December 5, 2026 joint statement],
+Anthropic and OpenAI reported mathematical weaknesses in some widely used
+cryptography and urged faster migration to post-quantum standards. They
+did not identify the affected algorithms or confirm a practical attack
+on secp256k1.
+
 Simply adding a post-quantum key to a multisig would leave the account
 vulnerable if the ECDSA keys could still meet the threshold on their own.
 An `AuthPolicy` requires at least one post-quantum signature and can also
 require an ECDSA signature.
+
+[classical attack on 256-bit elliptic curves]: https://words.filippo.io/nsa-advisory/
+[December 5, 2026 joint statement]: https://www.anthropic.com/news/joint-statement-cryptography
 
 # Specification
 
@@ -58,7 +69,7 @@ We chose ML-DSA because it is standardized in [FIPS 204] and other
 
 | Algorithm | Phase 1 | Classical strength (bits) | Signature size (bytes) | Reason |
 | --------- | ------- | ------------------------: | ---------------------: | ------ |
-| ML-DSA-44 | Included | 128 | 2,420 | Smallest keys and signatures in the family, with classical security comparable to secp256k1 ECDSA. |
+| ML-DSA-44 | Included | 128 | 2,420 | Smallest keys and signatures in the family. Matches the classical security traditionally attributed to secp256k1 ECDSA. |
 | ML-DSA-65 | Included | 192 | 3,309 | Offers a larger security margin at the cost of larger transactions. |
 | ML-DSA-87 | Deferred | 256 | 4,627 | The extra margin over ML-DSA-65 does not justify the storage and verification costs. |
 | Falcon (FN-DSA) | Deferred | [128, 256][FN-DSA strength] | [666 or 1,280][Falcon sizes] | Adopting Falcon before [NIST finalizes FIPS 206][Falcon] could commit Stacks to obsolete key and signature encodings. |

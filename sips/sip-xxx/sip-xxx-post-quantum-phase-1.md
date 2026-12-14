@@ -7,6 +7,7 @@ Title: Stacks Post-Quantum Update, Phase 1
 Author(s):
 
 - Jeff Bencin <jeff@stackslabs.com>
+- Leah McBeth <leah@stackslabs.com>
 
 Status: Draft
 
@@ -30,7 +31,9 @@ Phase 1 of the Stacks post-quantum update proposes the minimum changes
 needed to secure accounts without relying solely on ECDSA. It reserves
 derivation paths for post-quantum keys and introduces address hash modes
 for individual and multisig accounts. Both can receive assets before
-publishing their authorization policies.
+publishing their authorization policies. It also adds Clarity functions
+that verify ML-DSA signatures and compute SHAKE hashes, so contracts can
+check post-quantum signatures and derive the new addresses.
 
 # Copyright
 
@@ -55,8 +58,13 @@ Each new individual account uses one ML-DSA key. To create a multisig
 account, members exchange their individual addresses and agree on a
 threshold. Only members who sign need to reveal their public keys.
 
-Phase 1 covers account authorization. Miners and Stacks signers continue
-to use ECDSA to [sign blocks].
+Clarity's signature functions (`secp256k1-verify`, `secp256r1-verify`
+and `ed25519-verify`) all verify elliptic-curve signatures. This SIP adds
+[ML-DSA verification and SHAKE](#clarity-functions) so a contract can
+require a post-quantum signature before it acts.
+
+Phase 1 covers account authorization and Clarity. Miners and Stacks
+signers continue to use ECDSA to [sign blocks].
 
 [classical attack on 256-bit elliptic curves]: https://words.filippo.io/nsa-advisory/
 [December 5, 2026 joint statement]: https://www.anthropic.com/news/joint-statement-cryptography
@@ -301,6 +309,81 @@ the transaction if any check fails.
   3. Verify every signature against the key in its member's policy,
      including signatures beyond the threshold.
 
+## Clarity functions
+
+Clarity 8 adds five built-in functions. The verification functions use
+the same ML-DSA implementation as [transaction verification](#signing-and-verification).
+
+| Function | Input | Output |
+| -------- | ----- | ------ |
+| `ml-dsa-44-verify` | `(buff 1048576)`, `(buff 2420)`, `(buff 1312)`, `(buff 255)` | `bool` |
+| `ml-dsa-65-verify` | `(buff 1048576)`, `(buff 3309)`, `(buff 1952)`, `(buff 255)` | `bool` |
+| `ml-dsa-87-verify` | `(buff 1048576)`, `(buff 4627)`, `(buff 2592)`, `(buff 255)` | `bool` |
+| `shake128` | `(buff 1048576)`, `uint` literal | `(buff output-length)` |
+| `shake256` | `(buff 1048576)`, `uint` literal | `(buff output-length)` |
+
+### ML-DSA verification
+
+```clarity
+(ml-dsa-44-verify message signature public-key context)
+(ml-dsa-65-verify message signature public-key context)
+(ml-dsa-87-verify message signature public-key context)
+```
+
+Each function returns `true` if pure `ML-DSA.Verify` from [FIPS 204]
+accepts `signature` over `message` for `public-key` and `context`, using
+the parameter set in its name. Otherwise it returns `false`.
+
+- The function passes `message` to the scheme unchanged. It does not
+  hash the message first, and HashML-DSA is not supported.
+- `context` is the FIPS 204 context string. An empty buffer is valid.
+- `public-key` and `signature` MUST use `pkEncode` and `sigEncode`. If
+  either has the wrong length for the parameter set or fails to decode,
+  the function returns `false`. A call with well-typed arguments MUST
+  NOT raise a runtime error.
+- Every node MUST return the same result for the same inputs, so an
+  implementation MUST perform exactly the checks in FIPS 204.
+
+These functions verify signatures inside a contract. They do not change
+how the calling transaction is authorized. `ml-dsa-87-verify` is
+available to contracts even though [accounts](#post-quantum-algorithms)
+defer ML-DSA-87.
+
+Contracts should include a nonce or other single-use value in the signed
+message, along with the chain and contract it is meant for, as in
+[SIP-018]. A contract can store a hash of the public key and take the
+full key as an argument.
+
+### SHAKE
+
+```clarity
+(shake128 data output-length)
+(shake256 data output-length)
+```
+
+Each function computes the [FIPS 202] extendable-output function over
+`data` and returns the first `output-length` bytes. `output-length` MUST
+be a `uint` literal from `u1` to `u4096`, so the result type is known
+when the contract is analyzed. The existing `keccak256` uses the original
+Keccak padding and cannot substitute for either function.
+
+A contract can compute the [policy hash](#policy-hash) of a canonical
+policy as `(shake256 policy u20)` and pass it to `principal-construct?`
+with the [address version](#address-hash-modes). Together with
+`ml-dsa-44-verify` or `ml-dsa-65-verify`, this replaces the
+`secp256k1-recover?` and `principal-of?` [pattern](#backwards-compatibility)
+for the new individual addresses.
+
+### Runtime cost
+
+Each function has its own cost function. For the verification functions
+the input is the length of `message` in bytes. For the SHAKE functions
+it is the length of `data` plus `output-length`. Both costs are linear.
+The constants are still open and will be set by benchmarking the
+reference implementation.
+
+[FIPS 202]: https://doi.org/10.6028/NIST.FIPS.202
+
 # Related Work
 
 [SIP-027] recommends sorting hex-encoded public keys to simplify multisig
@@ -331,7 +414,9 @@ Two common contract patterns complicate migration.
 - A contract that hard-codes a principal may have no way to transfer
   its privileges.
 - The [SIP-018] pattern of calling `secp256k1-recover?` followed by
-  `principal-of?` cannot derive either new address type.
+  `principal-of?` cannot derive either new address type. ML-DSA has no
+  key recovery, so a contract must take the public key as an argument
+  and use the [Clarity functions](#clarity-functions) instead.
 
 Clarity principals can already encode the proposed version bytes. At
 activation, the [SIP-015] network checks in `is-standard`,
@@ -339,6 +424,10 @@ activation, the [SIP-015] network checks in `is-standard`,
 [new versions](#address-hash-modes) on their respective networks, even
 in deployed contracts. Nodes must also recognize those versions when
 [admitting transactions to the mempool].
+
+The five [Clarity function](#clarity-functions) names are reserved in
+contracts published with Clarity 8. Contracts published with earlier
+versions are unaffected.
 
 [SIP-015]: ../sip-015/sip-015-network-upgrade.md
 [SIP-018]: ../sip-018/sip-018-signed-structured-data.md
@@ -376,11 +465,26 @@ transaction ID while leaving the spend valid.
 Modes `0x08` and `0x0d` require a hard fork. Before activation, nodes
 MUST reject transactions using either mode and wallets should withhold
 the new receiving addresses. Historical blocks retain the rules of
-their epoch. The activation criteria and schedule are still open.
+their epoch. The [Clarity functions](#clarity-functions) activate in
+the same epoch with Clarity 8. The activation criteria and schedule are
+still open.
 
 # Reference Implementations
 
 No reference implementation is included in this draft.
+
+No Rust implementation of ML-DSA has been independently audited. Until
+one is, an implementation accepted for this SIP MUST meet four
+requirements.
+
+1. Pass the NIST ACVP `ML-DSA-sigVer-FIPS204` vectors for each included
+   parameter set, for both accepted and rejected signatures.
+2. Agree with at least one independent implementation over a large
+   random corpus.
+3. Reject malformed keys and signatures with the same result on every
+   supported platform, without panicking.
+4. Pin the library version. The version is part of the consensus
+   definition.
 
 # Test vectors
 
@@ -434,6 +538,20 @@ the addresses again and recompute the mainnet multisig address. Even
 with valid signatures from both mainnet members, the verifier MUST
 reject the policy because the third address is on the wrong network.
 
+## Clarity functions
+
+The verification functions MUST return the expected result for every
+`ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` external, pure test case in the
+NIST ACVP [`ML-DSA-sigVer-FIPS204`] vectors, passing each case's context.
+
+| Call | Result |
+| ---- | ------ |
+| `(shake128 0x u32)` | `0x7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26` |
+| `(shake256 0x616263 u32)` | `0x483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739` |
+| `(shake256 0x616263 u20)` | `0x483366601360a8771c6863080cc4114d8db44530` |
+
+[`ML-DSA-sigVer-FIPS204`]: https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-DSA-sigVer-FIPS204
+
 # Open questions
 
 - **Address length.** Should new addresses use 256-bit policy hashes?
@@ -449,6 +567,17 @@ reject the policy because the third address is on the wrong network.
 - **Verification cost.** Should consensus limit the number of multisig
   members or signatures per transaction? Stacks Core's [mempool fee check]
   accounts for transaction size but runs after signature verification.
+
+- **Clarity parameter sets.** This draft includes `ml-dsa-87-verify`
+  for contracts that want the larger margin, although
+  [accounts](#post-quantum-algorithms) defer ML-DSA-87. Should Clarity
+  keep it, or match the account algorithms?
+- **Domain separation.** Transactions sign a 32-byte digest with an
+  empty context. A contract that accepts empty-context signatures over
+  32-byte messages shares that domain. Should transactions use a fixed,
+  non-empty context instead?
+- **SHAKE output limit.** Is 4,096 bytes the right maximum for
+  `output-length`?
 
 [mempool fee check]: https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/stacks/db/blocks.rs#L6613-L6629
 

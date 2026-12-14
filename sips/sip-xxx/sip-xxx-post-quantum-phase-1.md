@@ -28,9 +28,10 @@ Discussions-To:
 
 Phase 1 of the Stacks post-quantum update proposes the minimum changes
 needed to let users secure an account without relying solely on ECDSA.
-It reserves derivation paths for post-quantum keys and introduces a new
-address hash mode. Users can derive an address from an authorization
-policy (`AuthPolicy`) and receive assets before publishing the policy.
+It reserves derivation paths for post-quantum keys and introduces two
+address hash modes, one for individual accounts and one for multisig.
+Both allow users to receive assets before publishing their authorization
+policy.
 
 # Copyright
 
@@ -44,7 +45,7 @@ Stacks transactions currently use ECDSA over secp256k1. Broadcasting a
 transaction reveals the signer's public key. A sufficiently powerful
 quantum computer could then [recover the private key][security].
 
-While quantum harwware capable of these attacks may still be years away,
+While quantum hardware capable of these attacks may still be years away,
 the primary reason to begin migrating now is the risk of a [classical attack
 on 256-bit elliptic curves]. In their [December 5, 2026 joint statement],
 Anthropic and OpenAI reported mathematical weaknesses in some widely used
@@ -52,10 +53,10 @@ cryptography and urged faster migration to post-quantum standards. They
 did not identify the affected algorithms or confirm a practical attack
 on secp256k1.
 
-Simply adding a post-quantum key to a multisig would leave the account
-vulnerable if the ECDSA keys could still meet the threshold on their own.
-An `AuthPolicy` requires at least one post-quantum signature and can also
-require an ECDSA signature.
+An individual account uses one post-quantum key. To create a multisig
+account, members need only agree on a threshold and exchange their
+individual addresses. Each member can then derive the same multisig
+address without collecting the others' public keys.
 
 [classical attack on 256-bit elliptic curves]: https://words.filippo.io/nsa-advisory/
 [December 5, 2026 joint statement]: https://www.anthropic.com/news/joint-statement-cryptography
@@ -69,7 +70,7 @@ We chose ML-DSA because it is standardized in [FIPS 204] and other
 
 | Algorithm | Phase 1 | Classical strength (bits) | Signature size (bytes) | Reason |
 | --------- | ------- | ------------------------: | ---------------------: | ------ |
-| ML-DSA-44 | Included | 128 | 2,420 | Smallest keys and signatures in the family. Matches the classical security traditionally attributed to secp256k1 ECDSA. |
+| ML-DSA-44 | Included | 128 | 2,420 | Recommended default. The smallest keys and signatures in the family offer the classical security traditionally attributed to secp256k1 ECDSA. |
 | ML-DSA-65 | Included | 192 | 3,309 | Offers a larger security margin at the cost of larger transactions. |
 | ML-DSA-87 | Deferred | 256 | 4,627 | The extra margin over ML-DSA-65 does not justify the storage and verification costs. |
 | Falcon (FN-DSA) | Deferred | [128, 256][FN-DSA strength] | [666 or 1,280][Falcon sizes] | Adopting Falcon before [NIST finalizes FIPS 206][Falcon] could commit Stacks to obsolete key and signature encodings. |
@@ -149,19 +150,14 @@ signature. Retries must reuse the original signed message and signature.
 
 ## Account Authorization Policy
 
-An `AuthPolicy` specifies a set of public keys, a weight for each key, and
-a threshold. The following Rust types illustrate the policy.
+An `AuthPolicy` contains one public key and requires one signature.
+A `MultisigAuthPolicy` lists *N* distinct individual addresses and a
+threshold *M*. At least *M* members must sign. Each address counts once.
 
 ```rust
 struct AuthPolicy {
-    keys: Vec<WeightedKey>,
-    threshold: u16,
-}
-
-struct WeightedKey {
     algorithm: SignatureAlgorithm,
     public_key: Vec<u8>,
-    weight: u16,
 }
 
 // Variants MUST remain in ASCII order by serialized identifier.
@@ -169,7 +165,11 @@ struct WeightedKey {
 enum SignatureAlgorithm {
     MlDsa44,
     MlDsa65,
-    Secp256k1Ecdsa,
+}
+
+struct MultisigAuthPolicy {
+    threshold: u16,
+    members: Vec<StacksAddress>,
 }
 ```
 
@@ -181,70 +181,53 @@ Each algorithm has a permanent ASCII identifier.
 | -------------------- | ---------- |
 | `MlDsa44` | `ml-dsa-44` |
 | `MlDsa65` | `ml-dsa-65` |
-| `Secp256k1Ecdsa` | `secp256k1-ecdsa` |
 
-- **ML-DSA** public keys and signatures MUST use `pkEncode` and `sigEncode` from
-  [FIPS 204]. Use `ML-DSA.Sign` and `ML-DSA.Verify` with the indicated
-  parameter set, the raw bytes of `presign-sighash` as the message and an
-  empty context.
-- **ECDSA** keys and signatures MUST use the compressed public key and
-  low-`s` recoverable signature encodings from [SIP-005]. Sign
-  `presign-sighash` directly. The signature MUST recover the indexed key.
-
-### Policy validation
-
-A valid policy MUST satisfy all of the following conditions.
-
-1. Each public key is valid for its algorithm. Each (algorithm, public key)
-   pair appears only once.
-2. Weights and the threshold are integers from 1 to 65,535 inclusive.
-3. The threshold exceeds the combined weight of all classical keys and
-   is at most the total weight of all keys.
-
-All weight sums MUST be computed exactly, including sums greater than
-65,535. A 64-bit unsigned integer suffices.
-
-Consider two classical keys of weight 1 each and one post-quantum key of
-weight 2.
-
-| Threshold | Valid policy? | Signatures required                        |
-| --------- | ------------- | ------------------------------------------ |
-| 2         | No            | The two classical keys alone suffice.      |
-| 3         | Yes           | The post-quantum key and either other key. |
-| 4         | Yes           | All three keys.                            |
+Public keys and signatures MUST use `pkEncode` and `sigEncode` from
+[FIPS 204] for the indicated parameter set. Use `ML-DSA.Sign` and
+`ML-DSA.Verify` with the raw bytes of `presign-sighash` as the message
+and an empty context.
 
 ### Canonical serialization
 
-The address depends on the exact bytes of the serialized `AuthPolicy`.
-Adding or deprecating an algorithm MUST leave the serialized bytes of
-every existing policy unchanged.
+Both policies serialize to ASCII with no whitespace, trailing comma or
+terminating byte. Adding or deprecating an algorithm MUST leave the
+serialized bytes of every existing policy unchanged. Verifiers MUST
+reject noncanonical encodings and unknown algorithms.
 
-Serialize the policy as a comma-separated ASCII string. The first two
-fields are the literal `stacks-auth-policy-v1` and the threshold. Append one
-field per key in the form `<identifier>:<public_key>:<weight>`.
-
-For example, the following policy requires both signatures. The public
-keys are abbreviated for readability.
+#### Individual accounts
 
 ```text
-stacks-auth-policy-v1,2,ml-dsa-44:<ml_dsa_key>:1,secp256k1-ecdsa:<ecdsa_key>:1
+stacks-auth-policy-v1,<identifier>:<public_key>
 ```
 
-- Encode public keys as lowercase hexadecimal, preserving leading zero
-  bytes. Omit the `0x` prefix.
-- Encode the threshold and weights as unsigned decimal integers without
-  leading zeros.
-- Entries MUST be in strictly increasing order by identifier (ASCII), then
-  by public key (lexicographic byte order).
-- Include no whitespace, trailing comma, or terminating byte.
+Encode the public key as lowercase hexadecimal, preserving leading zero
+bytes and omitting the `0x` prefix. The key MUST be valid for the named
+algorithm. New identifiers MUST match `[a-z0-9-]+` and MUST never reuse
+an existing or retired identifier.
 
-New algorithms MUST use distinct identifiers matching `[a-z0-9-]+`.
-Identifiers MUST never be reassigned. Verifiers MUST reject noncanonical
-encodings and unknown algorithms.
+#### Multisig accounts
+
+```text
+stacks-multisig-policy-v1,<threshold>,<address_0>,...,<address_N-1>
+```
+
+1. Encode the threshold as an unsigned decimal integer without leading
+   zeros. It MUST be between 1 and the number of members, inclusive, and
+   fit in a `u16`.
+2. Each member MUST be a complete, uppercase C32Check Stacks address,
+   including the leading `S`, version and checksum. Verifiers MUST check
+   the checksum, the 20-byte hash length and an exact match with the
+   re-encoded address.
+3. Each address MUST use the [individual account version](#address-hash-modes)
+   for the transaction's network. This excludes legacy accounts, nested
+   multisigs and addresses from other networks.
+4. Members MUST appear in strictly increasing lexicographic order by the
+   ASCII bytes of the full address. This excludes duplicates and gives
+   each set of members and threshold a unique serialization.
 
 ### Policy hash
 
-The new mode reuses [SHAKE256](https://doi.org/10.6028/NIST.FIPS.202)
+Both modes reuse [SHAKE256](https://doi.org/10.6028/NIST.FIPS.202)
 from ML-DSA to produce the 20-byte signer field in one step. This avoids
 the two hash functions in the legacy `RIPEMD160(SHA256(x))` construction.
 
@@ -255,80 +238,87 @@ signer = SHAKE256(serialize(policy), 160)
 The input is the [canonical serialization](#canonical-serialization)
 without a length prefix. The output length is in bits.
 
-The 160-bit output limits the security of the address regardless of the
-signature scheme. For a given address, a generic [quantum preimage search]
-would take about 2<sup>80</sup> hash queries.
+For a fixed address, a generic [quantum preimage search] would take about
+2<sup>80</sup> hash queries. A 160-bit hash also offers only [80 bits of
+classical collision resistance]. This matters during multisig setup,
+when a malicious member can influence the policy before anyone funds it.
 
 [quantum preimage search]: https://arxiv.org/pdf/1603.09383#page=3
+[80 bits of classical collision resistance]: https://bips.dev/341/
 
-### Address hash mode
+### Address hash modes
 
-Hash mode `0x08` identifies an `AuthPolicy` spending condition, regardless
-of the number of keys. To derive the address, prepend `S` to the C32Check
-encoding of the [policy hash](#policy-hash) using the network's version.
+Prepend `S` to the C32Check encoding of the [policy hash](#policy-hash)
+using the version for the account type and network.
 
-| Network | Version | Address prefix |
-| ------- | ------- | -------------- |
-| Mainnet | 23      | `SQ`           |
-| Testnet | 27      | `SV`           |
+| Hash mode | Policy | Mainnet version | Testnet version |
+| --------- | ------ | --------------- | --------------- |
+| `0x08` | `AuthPolicy` | 23 (`SQ`) | 27 (`SV`) |
+| `0x0d` | `MultisigAuthPolicy` | 24 (`SR`) | 28 (`SW`) |
+| `0x1d` | Reserved for weighted multisig | — | — |
 
-Only mode `0x08` can authorize a spend from these addresses. The [SIP-027]
-bit tests for legacy modes do not apply. Verifiers MUST NOT try another
-mode if verification fails.
+Both multisig modes preserve the [SIP-027] bits for multisig (`0x01`)
+and non-sequential signing (`0x04`). Verifiers MUST reject mode `0x1d`
+until a future SIP defines and activates it. For each new address version,
+verifiers MUST accept only the assigned mode.
 
 ### Spending condition
 
-Mode `0x08` retains the [SIP-005] hash mode, signer, nonce and fee fields
-and appends the fields below. All binary integers are unsigned and
-big-endian.
+Modes `0x08` and `0x0d` retain the [SIP-005] hash mode, signer, nonce
+and fee fields. Append the following fields in order. All binary
+integers are unsigned and big-endian.
 
 | Field | Encoding |
 | ----- | -------- |
 | Policy | Canonical policy bytes prefixed with their length as a 4-byte integer |
 | Signature count | 4-byte count of signature entries |
-| Signatures | A 4-byte key index followed by the algorithm's fixed-length signature, repeated once per entry |
+| Signature entries | One entry per signer, encoded as described below |
 
-Indices start at zero in canonical key order. A decoder MUST reject a
-signature count greater than the number of keys and check lengths against
-the remaining transaction bytes before allocating memory.
+- **Individual.** The single entry is the fixed-length signature for the
+  key in the `AuthPolicy`.
+- **Multisig.** Each entry contains a 4-byte member index, the member's
+  `AuthPolicy` with a 4-byte length prefix, and the fixed-length signature
+  for that key. Indices start at zero in canonical address order. Only
+  members who sign supply their individual policies.
+
+Decoders MUST check lengths and counts against the remaining transaction
+bytes before allocating memory.
 
 ### Signing and verification
 
-As in [SIP-027], all signers in a spending condition sign the same digest.
+As in [SIP-027], members can sign in any order. Each signs the same
+digest, which commits to the threshold and the full list of addresses
+for a multisig spend.
+
 For a standard transaction, compute the digest as follows.
 
 1. Copy the transaction. In the copy, set the nonce, fee and signature
-   count to zero and remove the signature entries. Preserve the policy
+   count to zero and remove all signature entries. Preserve the policy
    and all other fields.
 2. Compute `sighash` as the SHA-512/256 hash of the serialized copy.
 3. Using the original fee and nonce, each encoded in eight bytes, compute
    `presign-sighash = SHA-512/256(sighash || 0x04 || fee || nonce)`.
 
-The verifier MUST reject the transaction unless all of the following hold.
+The verifier MUST validate the policy for the indicated hash mode and
+check that its hash matches the signer. It MUST then apply the following
+rules and reject the transaction if any check fails.
 
-1. The policy is [valid](#policy-validation), canonically encoded and
-   hashes to the signer.
-2. All key indices are in range and strictly increasing.
-3. Every [signature](#key-and-signature-encodings) verifies against its
-   indexed public key, including signatures beyond the threshold.
-4. The combined weight of the signing keys meets or exceeds the threshold.
-
-### Open questions
-
-- **Sponsorship.** Should Phase 1 support sponsored transactions involving
-  mode `0x08`? The origin would use the [SIP-005] sponsor sentinel. We
-  still need to define how the sponsor signs the completed origin and its
-  own cleared spending condition, including when only one party uses `0x08`.
-- **Verification cost.** Should consensus limit the number of keys or
-  signatures per policy? Stacks Core's [mempool fee check] accounts for
-  transaction size, but runs after signature verification.
-
-[mempool fee check]: https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/stacks/db/blocks.rs#L6613-L6629
+- **Individual.** Require exactly one [signature](#key-and-signature-encodings)
+  and verify it against the key in the policy.
+- **Multisig.**
+  1. Require at least *M* and at most *N* entries. Member indices MUST
+     be in range and strictly increasing.
+  2. For each entry, validate the member's `AuthPolicy` and derive its
+     individual address on the transaction's network. It MUST match the
+     address at the indicated index.
+  3. Verify every signature against the key in its member's policy,
+     including signatures beyond the threshold.
 
 # Related Work
 
-The multisig schemes in [SIP-005] and [SIP-027] count ECDSA signatures.
-An `AuthPolicy` can assign different weights to individual keys.
+[SIP-027] recommends sorting hex-encoded public keys so wallets can
+reconstruct a multisig address without remembering key order. This SIP
+requires a canonical order for member addresses for the same reason.
 
 [NEAR] lets users register ML-DSA-65 access keys on an account. [Stellar]
 lets contracts verify ML-DSA signatures. Stacks users need a way to receive
@@ -343,40 +333,52 @@ assets at an address before registering a key or deploying a contract.
 
 Existing accounts keep their addresses and spending rules. To migrate,
 users must transfer assets to a new address while their ECDSA keys are
-still secure. Changing a policy, including rotating a key, also changes
-the address. Contracts that hard-code a principal may have no way to
+still secure. Contracts that hard-code a principal may have no way to
 transfer its privileges.
 
-Clarity principals already allow version bytes 23 and 27. At activation,
-the [SIP-015] network checks in `is-standard`, `principal-construct?` and
-`principal-destruct?` recognize 23 on mainnet and 27 on testnet. This
-changes the results for those versions even in deployed contracts. Nodes
-must also recognize the new versions when [admitting transactions to the
-mempool].
+Rotating an individual key changes the address. Replacing that address
+in a multisig policy also changes the multisig address.
+
+Clarity principals can already encode the proposed version bytes. At
+activation, the [SIP-015] network checks in `is-standard`,
+`principal-construct?` and `principal-destruct?` recognize 23 and 24 on
+mainnet and 27 and 28 on testnet. This changes the results for those
+versions even in deployed contracts. Nodes must also recognize the new
+versions when [admitting transactions to the mempool].
 
 [SIP-015]: ../sip-015/sip-015-network-upgrade.md
 [admitting transactions to the mempool]: https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/stacks/db/blocks.rs#L6464-L6474
 
 ## Wallet support
 
-Before displaying a receiving address, wallets should take two precautions.
+To recover an individual address from a seed phrase, a wallet needs the
+key derivation method, path and algorithm. It can try both supported
+algorithms at each candidate path.
 
-1. Validate and back up the entire policy. A seed phrase alone may not
-   recover other signers' public keys, the weights or the threshold.
-2. Check that a spend including the policy and enough signatures to meet
-   the threshold fits within the [transaction size limit]. Otherwise the
-   address can receive funds that cannot be spent.
+For multisig accounts, wallets should take three steps before funding.
 
-When assembling a transaction, wallets should omit redundant signatures.
-Removing one can change the transaction ID while leaving the spend valid.
+1. Have each member verify the threshold, the full set of addresses and
+   the resulting multisig address.
+2. Back up the threshold and member addresses. The order can be
+   reconstructed. A member's seed phrase alone cannot recover the other
+   addresses. Once the account has spent funds, the policy is also
+   available in the spending transaction.
+3. Check that a transaction with the multisig policy, *M* individual
+   policies and *M* signatures fits within the [transaction size limit].
+   If the members' algorithms are unknown, use the largest supported
+   keys and signatures for this check.
+
+Wallets should omit redundant signatures. Removing one can change the
+transaction ID while leaving the spend valid.
 
 [transaction size limit]: https://github.com/stacks-network/stacks-core/blob/4.1.0/stacks-codec/src/transaction.rs#L55-L56
 
 # Activation
 
-Mode `0x08` requires a hard fork. Nodes MUST reject transactions using it
-before the activation epoch. Historical blocks retain the rules of their
-epoch. The activation criteria and schedule are still open.
+Modes `0x08` and `0x0d` require a hard fork. Nodes MUST reject transactions
+using either mode before the activation epoch. Historical blocks retain
+the rules of their epoch. The activation criteria and schedule are still
+open.
 
 # Reference Implementations
 
@@ -386,34 +388,72 @@ No reference implementation is included in this draft.
 
 ## Addresses
 
-For each parameter set, generate a single public key with
-`ML-DSA.KeyGen_internal` from FIPS 204, using 32 zero bytes as the seed.
-Give the key a weight of 1 and set the threshold to 1. The seed is public,
-so these addresses are for testing only.
+Generate each individual key with `ML-DSA.KeyGen_internal` from [FIPS 204].
+Repeat the indicated seed byte 32 times. These seeds are public and MUST
+NOT be used to secure funds.
 
-| Field | ML-DSA-44 | ML-DSA-65 |
-| ----- | --------- | --------- |
-| Signer | `9993fd93a2760879e87e19e0f86dc23044f8430b` | `59f70ea4584b6185ff9529e88cab4a567cbc37b7` |
-| Mainnet address | `SQ2CS7ZCKM9V0GYF8FRCY1Y3DR8R49Y231CG456DG` | `SQ1CZE3N4B15P31FZJMMYH35B99B7SF1QPZJT96M2` |
-| Testnet address | `SV2CS7ZCKM9V0GYF8FRCY1Y3DR8R49Y231CA55QP3` | `SV1CZE3N4B15P31FZJMMYH35B99B7SF1QPW3XPYCE` |
+| Member index | Algorithm | Seed byte | Signer |
+| -----------: | --------- | --------- | ------ |
+| 0 | ML-DSA-65 | `0x00` | `576feb4b0c924b79c70a9504e98a4ac8bd3884c4` |
+| 1 | ML-DSA-44 | `0x00` | `f5e64206fc2988772be369340d6e1349dbf918e5` |
+| 2 | ML-DSA-44 | `0x01` | `0ed985b117fcf4619b2d2a0c1fa8ef0d4447351e` |
+
+On each network, use the three addresses in the order shown to create
+a 2-of-3 multisig. Member 2 sorts last by ASCII address even though its
+signer hash sorts first in binary.
+
+| Account | Mainnet address | Testnet address |
+| ------- | --------------- | --------------- |
+| Member 0 | `SQ1BPZTTB1J94PYE71AAG9TCA9B4BTE44RGDDH6A6` | `SV1BPZTTB1J94PYE71AAG9TCA9B4BTE44RJS6AM5B` |
+| Member 1 | `SQ3TYCGG6ZGMRGXSBWDMK83BE2D4XQY8RWPAT4ZCD` | `SV3TYCGG6ZGMRGXSBWDMK83BE2D4XQY8RWQKK5H00` |
+| Member 2 | `SQ7DK1DH2ZYF8RCV5MN0R7X8XW6M8HSN3RD5X5D6` | `SV7DK1DH2ZYF8RCV5MN0R7X8XW6M8HSN3RSZ5Q0C` |
+| Multisig | `SR1Z8T9M68VG05VNCX68Z1D7NW5W6059R7MR9502Y` | `SW16GM3BC7VRVX2YMXJ8TXC7JCJDXHFVK6NYS7RPZ` |
+
+The network version in each member address changes the multisig policy
+hash.
+
+| Network | Multisig signer |
+| ------- | --------------- |
+| Mainnet | `7e8d268646e002eeace991f0b4f5e1786015383d` |
+| Testnet | `4d0a0d6c3ef1be8bd4ec91aeb0f2649bd8bf7335` |
 
 ## Standard transactions
 
-For each policy above, construct a standard mainnet STX transfer (chain ID
+For each origin below, construct a standard mainnet STX transfer (chain ID
 `0x00000001`) of 1 µSTX to `SP000000000000000000002Q6VF78`. Use nonce 7,
-a fee of 10,000 µSTX, anchor mode `0x03`, post-condition mode `0x02`, no
+a fee of 20,000 µSTX, anchor mode `0x03`, post-condition mode `0x02`, no
 post-conditions and a memo of 34 zero bytes.
 
-| Algorithm | `presign-sighash` | Signed transaction size (bytes) |
-| --------- | ----------------- | ------------------------------: |
-| ML-DSA-44 | `e5532564cc75d3dd6a4809241611b380a99ad2dc373ce2609126c297c20edeb4` | 5,206 |
-| ML-DSA-65 | `ebb67df6c6e41b1fcca84f9396f0a44bf3a31e094dea4bc5da99d9a31c21fe9d` | 7,375 |
+| Origin | Signers | `presign-sighash` | Signed transaction size (bytes) |
+| ------ | ------- | ----------------- | ------------------------------: |
+| Member 0 | 0 | `b74d0c8099950905063ae16ebcad42a1a8724cb3b017b41f2215255036dadc0f` | 7,367 |
+| Member 1 | 1 | `332b797e2d8ef33ce51271b2ab928d40cb2d0190c085233866f1396d0c8a7979` | 5,198 |
+| Multisig | 0 and 2 | `3eabdbf99a4f260997c4fcbbfaebe41930b3574a2a6bc9555c05fe7dd2b07261` | 12,611 |
+
+As a negative test, replace member 1 with its testnet address, sort
+the addresses again and recompute the mainnet multisig address. Even
+with valid signatures from both mainnet members, the verifier MUST
+reject the policy because the third address is on the wrong network.
+
+# Open questions
+
+- **Address length.** Should new addresses use 256-bit policy hashes?
+  This would increase collision resistance but require changes to the
+  20-byte signer field and Clarity principals.
+- **Account migration.** Should existing accounts be able to set or
+  update their `AuthPolicy` without changing their address? How would
+  an account authorize the first update if its ECDSA key is compromised?
+- **Sponsorship.** Should Phase 1 support sponsored transactions with
+  either new mode? How should the sponsor commit to the completed origin
+  when only one party uses a new mode?
+- **Verification cost.** Should consensus limit the number of multisig
+  members or signatures per transaction? Stacks Core's [mempool fee check]
+  accounts for transaction size but runs after signature verification.
+
+[mempool fee check]: https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/stacks/db/blocks.rs#L6613-L6629
 
 # Potential Phase 2 items
 
-Depending on what remains after Phase 1, a second phase may address
-either of the following.
-
-- An address format with a longer hash.
-- A way for existing accounts to adopt an `AuthPolicy` without changing
-  their address.
+A second phase could introduce weighted multisig using the reserved
+hash mode and address any [open questions](#open-questions) deferred
+from Phase 1.

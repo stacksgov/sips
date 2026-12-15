@@ -7,7 +7,6 @@ Title: Stacks Post-Quantum Update, Phase 1
 Author(s):
 
 - Jeff Bencin <jeff@stackslabs.com>
-- Leah McBeth <leah@stackslabs.com>
 
 Status: Draft
 

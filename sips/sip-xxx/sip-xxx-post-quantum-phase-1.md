@@ -472,9 +472,9 @@ still open.
 
 No reference implementation is included in this draft.
 
-No Rust implementation of ML-DSA has been independently audited. Until
-one is, an implementation accepted for this SIP MUST meet four
-requirements.
+The Rust library evaluated so far, RustCrypto `ml-dsa` 0.1.2, has not
+been independently audited. Whether or not its library has been audited,
+an implementation accepted for this SIP MUST meet four requirements.
 
 1. Pass the NIST ACVP `ML-DSA-sigVer-FIPS204` vectors for each included
    parameter set, for both accepted and rejected signatures.

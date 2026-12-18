@@ -55,9 +55,9 @@ Existing accounts keep their addresses and spending rules. To
 [migrate](#backwards-compatibility), users transfer their assets to a
 new post-quantum address.
 
-Each new individual account requires an ML-DSA signature. Users who
-keep an ECDSA key on a hardware wallet can require its signature as
-well, even if they sign with ML-DSA on another device.
+An individual account can use ML-DSA-44, ML-DSA-65 or both. Users who
+keep an ECDSA key on a hardware wallet can also require its signature,
+even if they sign with ML-DSA on another device.
 
 To create a multisig account, members exchange their individual addresses
 and agree on a threshold. Only members who sign need to reveal their
@@ -135,18 +135,21 @@ m/5757'/20561'/0'/<account>'/<key_index>'
 
 ## Account Authorization Policy
 
-An `AuthPolicy` MUST contain exactly one ML-DSA key and MAY include one
-secp256k1 ECDSA key. A policy with both keys is a *hybrid policy* and
-requires both signatures on every spend.
+An `AuthPolicy` MUST contain at least one post-quantum public key and
+at most one key per `SignatureAlgorithm`. In Phase 1, ML-DSA-44 and
+ML-DSA-65 qualify as post-quantum. A policy that also includes a
+secp256k1 ECDSA key is a *hybrid policy*.
+
+Every transaction from an individual account MUST include exactly one
+valid signature for each public key in its `AuthPolicy`.
 
 A `MultisigAuthPolicy` lists *N* distinct individual addresses and a
-threshold *M*. At least *M* members must satisfy their own `AuthPolicy`.
-Each member counts once, including a member with a hybrid policy.
+threshold *M*. At least *M* members MUST sign. Each signing member MUST
+satisfy its entire `AuthPolicy` and counts once toward the threshold.
 
 ```rust
 struct AuthPolicy {
-    ml_dsa: PublicKey,
-    ecdsa: Option<PublicKey>,
+    keys: Vec<PublicKey>,
 }
 
 struct PublicKey {
@@ -178,7 +181,7 @@ Each algorithm has a permanent ASCII identifier.
 | `MlDsa65` | `ml-dsa-65` |
 | `Secp256k1Ecdsa` | `secp256k1-ecdsa` |
 
-Both algorithms use the same 32-byte [`presign-sighash`](#signing-and-verification).
+All signatures cover the same 32-byte [`presign-sighash`](#signing-and-verification).
 
 - **ML-DSA.** Keys and signatures MUST use `pkEncode` and `sigEncode` from
   [FIPS 204] for the selected parameter set. Use pure `ML-DSA.Sign` and
@@ -196,12 +199,12 @@ reject noncanonical encodings and unknown algorithms.
 
 #### Individual accounts
 
-The following are the only valid forms. The first identifier MUST be
-`ml-dsa-44` or `ml-dsa-65`. If present, the ECDSA key MUST come last.
+Start with `stacks-auth-policy-v1` and append `,<identifier>:<public_key>`
+for each key. Identifiers MUST appear in strictly increasing ASCII order.
+For example, a policy with all three keys has the following form.
 
 ```text
-stacks-auth-policy-v1,<identifier>:<ml_dsa_key>
-stacks-auth-policy-v1,<identifier>:<ml_dsa_key>,secp256k1-ecdsa:<ecdsa_key>
+stacks-auth-policy-v1,ml-dsa-44:<key_44>,ml-dsa-65:<key_65>,secp256k1-ecdsa:<ecdsa_key>
 ```
 
 Encode each public key as lowercase hexadecimal, preserving leading zero
@@ -284,12 +287,10 @@ are unsigned and big-endian.
 | Signature count | 4-byte count of signature entries |
 | Signature entries | One entry per signing account, encoded as described below |
 
-Each entry contains the fixed-length signatures in policy order. For a
-hybrid policy, concatenate `ml_dsa_signature || ecdsa_signature` with no
-separator or length prefix. The pair counts as one entry.
+Within each entry, concatenate the fixed-length signatures in policy
+order with no separators or length prefixes.
 
-- **Individual.** The single entry contains only the signatures required
-  by the `AuthPolicy`.
+- **Individual.** The single entry consists of the concatenated signatures.
 - **Multisig.** Each entry contains a 4-byte member index, the member's
   `AuthPolicy` with a 4-byte length prefix, and the signatures required
   by that policy. Indices start at zero in canonical address order. Only
@@ -318,11 +319,11 @@ SHA-512/256 provides [128 bits of classical collision resistance][security]
 even when the signer uses ML-DSA-65.
 
 The verifier MUST recompute the digest, validate the policy for the
-indicated mode and check that its hash matches the signer. Each entry
-MUST contain exactly one [signature](#key-and-signature-encodings) per
-key in its individual policy. Verify each signature against the
-corresponding key and the same digest. Verifiers MUST reject the
-transaction if any check fails, even for entries beyond the threshold.
+indicated mode and check that its hash matches the signer. It MUST
+verify each [signature](#key-and-signature-encodings) against that
+digest and the key at the same position in the individual policy.
+The verifier MUST reject the transaction if any entry has a missing,
+extra or invalid signature, even if other members meet the threshold.
 
 - **Individual.** Require exactly one entry for the account's `AuthPolicy`.
 - **Multisig.**
@@ -353,10 +354,9 @@ first spend exposes the public key before confirmation. If an attacker
 can recover the private key in that interval, they can sign a competing
 transaction.
 
-Adding or removing an ECDSA key changes the individual address, as does
-rotating either key. Replacing a member or changing the threshold changes
-the multisig address. Assets and contract privileges stay with the old
-principal.
+Adding, removing or rotating any key changes the individual address.
+Replacing a member or changing the threshold changes the multisig
+address. Assets and contract privileges stay with the old principal.
 
 The 20 bytes of a new address are a [policy hash](#policy-hash), not the
 HASH160 of a public key or redeem script. Neither new address type has
@@ -385,16 +385,16 @@ in deployed contracts. Nodes must also recognize those versions when
 
 ## Wallet support
 
-Wallets should document the derivation method and path for each key.
-Recovering a hybrid account requires both keys. If separate devices hold
-them, back up each device's recovery information and record which keys
-belong together.
+Recovering an individual account requires every key in its policy.
+Wallets should record which keys belong together and document the
+algorithm, derivation method and path for each key. Users should back
+up the recovery information for every device involved.
 
 A hardware wallet can co-sign with ECDSA without implementing ML-DSA.
 Its app still needs to parse the spending condition and compute the
 signing digest. The [Stacks Ledger app's transaction parser] does not
-yet recognize either new hash mode. Check that both devices can sign
-before funding a hybrid account.
+yet recognize either new hash mode. Check that all required devices
+can sign before funding the account.
 
 Use a fresh ECDSA key for a hybrid account. Publishing its policy also
 exposes the public key of any legacy account that reuses that key.
@@ -412,10 +412,11 @@ For multisig accounts, wallets should take three steps before funding.
    record of its members.
 3. Check that a transaction with the multisig policy and *M* complete
    entries fits within the [transaction size limit]. If the members'
-   policies are unknown, allow for *M* hybrid policies using ML-DSA-65.
+   policies are unknown, allow for all three keys and signatures per
+   signing member.
 
-Wallets should omit redundant signatures. Removing one can change the
-transaction ID while leaving the spend valid.
+Wallets should include only *M* complete member entries. Removing an
+extra entry can change the transaction ID while leaving the spend valid.
 
 [Stacks Ledger app's transaction parser]: https://github.com/LedgerHQ/app-stacks/blob/73bb336b198a9d622a761b826e2f93bfecde250d/app/rust/src/parser/parser_common.rs#L152-L176
 [transaction size limit]: https://github.com/stacks-network/stacks-core/blob/4.1.0/stacks-codec/src/transaction.rs#L55-L56
@@ -451,10 +452,14 @@ Derive the following additional accounts on each network.
 
 - **2-of-3.** Use members 0, 1 and 2 in that order. Member 2 sorts last
   by ASCII address even though its signer hash sorts first in binary.
-- **Hybrid.** Pair member 1's ML-DSA-44 key with the compressed public
-  key for secp256k1 private scalar 1. The resulting signer is
+- **44 + ECDSA.** Pair member 1's ML-DSA-44 key with the compressed
+  public key for secp256k1 private scalar 1. The resulting signer is
   `3eb220bff1bbede49cb6e576c29faae6040c6997`.
-- **2-of-2.** Use member 0 and the hybrid address in that order.
+- **44 + 65.** Use member 1's ML-DSA-44 key and member 0's ML-DSA-65 key
+  in one `AuthPolicy`. The signer is `f43ca415d157d98f0718f3cb11f6d82f1fd5edd8`.
+- **44 + 65 + ECDSA.** Append the same ECDSA key to the 44 + 65 policy.
+  The signer is `1448182b1d30e36fdf38d4944b1173a0017172b6`.
+- **2-of-2.** Use member 0 and the 44 + ECDSA address in that order.
 
 | Account | Mainnet address | Testnet address |
 | ------- | --------------- | --------------- |
@@ -462,7 +467,9 @@ Derive the following additional accounts on each network.
 | Member 1 | `SQ3TYCGG6ZGMRGXSBWDMK83BE2D4XQY8RWPAT4ZCD` | `SV3TYCGG6ZGMRGXSBWDMK83BE2D4XQY8RWQKK5H00` |
 | Member 2 | `SQ7DK1DH2ZYF8RCV5MN0R7X8XW6M8HSN3RD5X5D6` | `SV7DK1DH2ZYF8RCV5MN0R7X8XW6M8HSN3RSZ5Q0C` |
 | 2-of-3 | `SR1Z8T9M68VG05VNCX68Z1D7NW5W6059R7MR9502Y` | `SW16GM3BC7VRVX2YMXJ8TXC7JCJDXHFVK6NYS7RPZ` |
-| Hybrid | `SQZB485ZY6XYVS4WPVJQDGMZNBK08339JY9X0B7T` | `SVZB485ZY6XYVS4WPVJQDGMZNBK08339JXXF2X7C` |
+| 44 + ECDSA | `SQZB485ZY6XYVS4WPVJQDGMZNBK08339JY9X0B7T` | `SVZB485ZY6XYVS4WPVJQDGMZNBK08339JXXF2X7C` |
+| 44 + 65 | `SQ3T3S90NT5BXK3R733SWP4FPV0QHZNFDV1D0G8XA` | `SV3T3S90NT5BXK3R733SWP4FPV0QHZNFDV0820JA7` |
+| 44 + 65 + ECDSA | `SQA4G61B3MRE6VYZ73A98JRHEEG02WBJPRX82HM0` | `SVA4G61B3MRE6VYZ73A98JRHEEG02WBJPTTDQZ5G` |
 | 2-of-2 | `SR38H526A2ZAY0W5BCC0TP5HPY8JEDVVJ88KGWWJV` | `SW35WGS1B4WWG568B14K4XVCHAB8CKN4R3VATP7ZT` |
 
 The network version in each member address changes the multisig policy
@@ -480,18 +487,23 @@ For each origin below, construct a standard mainnet STX transfer (chain ID
 a fee of 20,000 µSTX, anchor mode `0x03`, post-condition mode `0x02`, no
 post-conditions and a memo of 34 zero bytes.
 
-| Origin | Signers | `presign-sighash` | Signed transaction size (bytes) |
-| ------ | ------- | ----------------- | ------------------------------: |
-| Member 0 | 0 | `b74d0c8099950905063ae16ebcad42a1a8724cb3b017b41f2215255036dadc0f` | 7,367 |
-| Member 1 | 1 | `332b797e2d8ef33ce51271b2ab928d40cb2d0190c085233866f1396d0c8a7979` | 5,198 |
+| Origin | Signing member indices | `presign-sighash` | Signed transaction size (bytes) |
+| ------ | ---------------------- | ----------------- | ------------------------------: |
+| Member 0 | — | `b74d0c8099950905063ae16ebcad42a1a8724cb3b017b41f2215255036dadc0f` | 7,367 |
+| Member 1 | — | `332b797e2d8ef33ce51271b2ab928d40cb2d0190c085233866f1396d0c8a7979` | 5,198 |
 | 2-of-3 | 0 and 2 | `3eabdbf99a4f260997c4fcbbfaebe41930b3574a2a6bc9555c05fe7dd2b07261` | 12,611 |
-| Hybrid | Hybrid | `b9598ccb42e2cad46eadb874ae4f3b84eb4dc689773f669708f359cd4672ddc5` | 5,346 |
-| 2-of-2 | 0 and Hybrid | `24f3673a9a18d2fb8c2cfcb42c18fc8dc2854c3765c4214f07126112627adc82` | 12,717 |
+| 44 + ECDSA | — | `b9598ccb42e2cad46eadb874ae4f3b84eb4dc689773f669708f359cd4672ddc5` | 5,346 |
+| 44 + 65 | — | `87994c7de0b2f9b7c931aa9df5da309b82aa9c4815e1353b49130cfdae8a750d` | 12,422 |
+| 44 + 65 + ECDSA | — | `355075957586fd626480c80b89ea920a2702d41007570cb88bb044192ec47196` | 12,570 |
+| 2-of-2 | 0 and 1 | `24f3673a9a18d2fb8c2cfcb42c18fc8dc2854c3765c4214f07126112627adc82` | 12,717 |
 
 The verifier MUST reject each of the following cases.
 
-- Omit either signature from the hybrid entry in the hybrid or 2-of-2
-  transfer.
+- Use an empty `AuthPolicy`, an ECDSA-only policy or a policy with
+  both ML-DSA-44 keys from members 1 and 2.
+- In the three-key transfer, omit a signature, duplicate a signature
+  or swap two signatures.
+- Omit either signature from the hybrid entry in the 2-of-2 transfer.
 - Supply only the hybrid entry in the 2-of-2 transaction. Its two
   signatures satisfy just one member.
 - In the 2-of-3 policy, replace member 1 with its testnet address, sort

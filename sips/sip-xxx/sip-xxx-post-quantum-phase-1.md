@@ -157,12 +157,13 @@ struct PublicKey {
     bytes: Vec<u8>,
 }
 
-// Variants MUST remain in ASCII order by serialized identifier.
+// Variants MUST remain in increasing order by identifier.
 // Check this at compile time or in a unit test to avoid sorting at runtime.
+#[repr(u16)]
 enum SignatureAlgorithm {
-    MlDsa44,
-    MlDsa65,
-    Secp256k1Ecdsa,
+    MlDsa44 = 0x0001,
+    MlDsa65 = 0x0002,
+    Secp256k1Ecdsa = 0x0003,
 }
 
 struct MultisigAuthPolicy {
@@ -173,13 +174,14 @@ struct MultisigAuthPolicy {
 
 ### Key and signature encodings
 
-Each algorithm has a permanent ASCII identifier.
+Each algorithm has a permanent `u16` identifier. Identifiers MUST NOT be
+renumbered or reused, even after an algorithm is retired.
 
-| `SignatureAlgorithm` | Identifier |
-| -------------------- | ---------- |
-| `MlDsa44` | `ml-dsa-44` |
-| `MlDsa65` | `ml-dsa-65` |
-| `Secp256k1Ecdsa` | `secp256k1-ecdsa` |
+| Identifier | Algorithm | Public key length (bytes) |
+| ---------- | --------- | ------------------------: |
+| `0x0001` | ML-DSA-44 | 1,312 |
+| `0x0002` | ML-DSA-65 | 1,952 |
+| `0x0003` | secp256k1 ECDSA | 33 |
 
 All signatures cover the same 32-byte [`presign-sighash`](#signing-and-verification).
 
@@ -192,27 +194,60 @@ All signatures cover the same 32-byte [`presign-sighash`](#signing-and-verificat
 
 ### Canonical serialization
 
-Both policies serialize to ASCII with no whitespace, trailing comma or
-terminating byte. Adding or deprecating an algorithm MUST leave the
-serialized bytes of every existing policy unchanged. Verifiers MUST
-reject noncanonical encodings and unknown algorithms.
+Verifiers MUST reject noncanonical encodings. The encoding of an existing
+policy MUST remain byte-for-byte identical when an implementation adds
+or reorders struct fields or when Stacks adds or deprecates an algorithm.
+New optional fields MUST contribute no bytes when absent. Any field
+that changes what a policy authorizes MUST be reflected in its encoding.
 
 #### Individual accounts
 
-Start with `stacks-auth-policy-v1` and append `,<identifier>:<public_key>`
-for each key. Identifiers MUST appear in strictly increasing ASCII order.
-For example, a policy with all three keys has the following form.
+In Phase 1, two `AuthPolicy` values are equal if they contain the same
+set of (algorithm, public key) pairs. Serialization MUST give a one-to-one
+mapping between valid policies and accepted byte strings. The following
+checks apply before [hashing](#policy-hash).
+
+| Requirement | Round-trip check |
+| ----------- | ---------------- |
+| Distinct policies have distinct encodings. | `deserialize(serialize(p)) == p` for every valid policy `p`. |
+| Each policy has exactly one valid encoding. | `serialize(deserialize(b)) == b` for every accepted byte string `b`. |
+
+Start with the 21-byte ASCII domain separator `stacks-auth-policy-v1`.
+Append one entry per key in strictly increasing numeric order by
+algorithm identifier. There is no key count or delimiter.
+
+| Field | Encoding |
+| ----- | -------- |
+| Algorithm identifier | `u16` |
+| Public key length | `u16` counting only the key bytes |
+| Public key | Raw bytes in the [algorithm's canonical encoding](#key-and-signature-encodings) |
+
+Both integers MUST occupy exactly two bytes in big-endian order, as in
+[SIP-005]. Write the most significant byte first, even when it is zero.
+Copy the public key bytes unchanged.
+
+For example, a policy requiring ML-DSA-44 and ECDSA occupies 1,374 bytes.
+Each pair of hexadecimal digits below represents one byte in wire order.
 
 ```text
-stacks-auth-policy-v1,ml-dsa-44:<key_44>,ml-dsa-65:<key_65>,secp256k1-ecdsa:<ecdsa_key>
+"stacks-auth-policy-v1"
+    || 00 01 || 05 20 || ml_dsa_44_key
+    || 00 03 || 00 21 || secp256k1_key
 ```
 
-Encode each public key as lowercase hexadecimal, preserving leading zero
-bytes and omitting the `0x` prefix. Each key MUST be valid for the named
-algorithm. New identifiers MUST match `[a-z0-9-]+` and MUST never reuse
-an existing or retired identifier.
+Strict ordering and a single encoding for each key give each policy
+one representation. The lengths make the key boundaries unambiguous
+even if a future algorithm uses variable-length keys. The maximum
+encoded length of a single public key is 65,535 bytes.
+
+Each Phase 1 key length MUST match the
+[specified size](#key-and-signature-encodings). Verifiers MUST reject
+invalid keys, truncated entries and trailing bytes.
 
 #### Multisig accounts
+
+Serialize the multisig policy as ASCII with no whitespace, trailing
+comma or terminating byte.
 
 ```text
 stacks-multisig-policy-v1,<threshold>,<address_0>,...,<address_N-1>
@@ -244,8 +279,10 @@ the two hash functions in the legacy `RIPEMD160(SHA256(x))` construction.
 signer = SHAKE256(serialize(policy), 160)
 ```
 
-The input is the [canonical serialization](#canonical-serialization)
-without a length prefix. The output length is in bits.
+Hash the [canonical serialization](#canonical-serialization), including
+each key's identifier and length. The outer policy length belongs only
+to the [spending condition](#spending-condition). The output length is
+in bits.
 
 For a fixed address, a generic [quantum preimage search] would take about
 2<sup>80</sup> hash queries. A 160-bit hash also offers only [80 bits of
@@ -287,8 +324,8 @@ are unsigned and big-endian.
 | Signature count | 4-byte count of signature entries |
 | Signature entries | One entry per signing account, encoded as described below |
 
-Within each entry, concatenate the fixed-length signatures in policy
-order with no separators or length prefixes.
+Within each entry, concatenate the fixed-length signatures in the same
+order as the keys, with no separators or length prefixes.
 
 - **Individual.** The single entry consists of the concatenated signatures.
 - **Multisig.** Each entry contains a 4-byte member index, the member's
@@ -297,8 +334,12 @@ order with no separators or length prefixes.
   members who sign supply their individual policies.
 
 Decoders MUST check lengths and counts against the remaining transaction
-bytes before allocating memory. Each policy MUST consume exactly its
-declared length.
+bytes before allocating memory. Each key MUST fit within its enclosing
+policy, and each policy MUST consume exactly its declared length.
+
+Verifiers MUST parse each supplied `AuthPolicy` to determine which
+signatures to check. They MUST reject unknown identifiers. Skipping
+one could leave a required signature unchecked.
 
 ### Signing and verification
 
@@ -444,41 +485,42 @@ Repeat the indicated seed byte 32 times.
 
 | Member index | Algorithm | Seed byte | Signer |
 | -----------: | --------- | --------- | ------ |
-| 0 | ML-DSA-65 | `0x00` | `576feb4b0c924b79c70a9504e98a4ac8bd3884c4` |
-| 1 | ML-DSA-44 | `0x00` | `f5e64206fc2988772be369340d6e1349dbf918e5` |
-| 2 | ML-DSA-44 | `0x01` | `0ed985b117fcf4619b2d2a0c1fa8ef0d4447351e` |
+| 0 | ML-DSA-65 | `0x00` | `50f977780e555c6d2ccd77794630fc720f2258e5` |
+| 1 | ML-DSA-44 | `0x00` | `886a85bf5398134c74e84528f87ba6ab8d2ac1b1` |
+| 2 | ML-DSA-44 | `0x01` | `b316d1cfa573d585c808682af3440b21585f15b8` |
 
 Derive the following additional accounts on each network.
 
-- **2-of-3.** Use members 0, 1 and 2 in that order. Member 2 sorts last
-  by ASCII address even though its signer hash sorts first in binary.
+- **2-of-3.** Use members 0, 1 and 2 in that order.
 - **44 + ECDSA.** Pair member 1's ML-DSA-44 key with the compressed
   public key for secp256k1 private scalar 1. The resulting signer is
-  `3eb220bff1bbede49cb6e576c29faae6040c6997`.
+  `2ad870c4818794737bfeab6a9b5e947c1e60ce7c`.
 - **44 + 65.** Use member 1's ML-DSA-44 key and member 0's ML-DSA-65 key
-  in one `AuthPolicy`. The signer is `f43ca415d157d98f0718f3cb11f6d82f1fd5edd8`.
+  in one `AuthPolicy`. The signer is `040c2d3210d2ae82813c5964360e82383c5dc7df`.
 - **44 + 65 + ECDSA.** Append the same ECDSA key to the 44 + 65 policy.
-  The signer is `1448182b1d30e36fdf38d4944b1173a0017172b6`.
+  The signer is `e6665c43d09f8dfaf5f77a1de2f65c1474f52961`.
 - **2-of-2.** Use member 0 and the 44 + ECDSA address in that order.
+  The hybrid address sorts last in ASCII order even though its signer
+  hash sorts first in binary.
 
 | Account | Mainnet address | Testnet address |
 | ------- | --------------- | --------------- |
-| Member 0 | `SQ1BPZTTB1J94PYE71AAG9TCA9B4BTE44RGDDH6A6` | `SV1BPZTTB1J94PYE71AAG9TCA9B4BTE44RJS6AM5B` |
-| Member 1 | `SQ3TYCGG6ZGMRGXSBWDMK83BE2D4XQY8RWPAT4ZCD` | `SV3TYCGG6ZGMRGXSBWDMK83BE2D4XQY8RWQKK5H00` |
-| Member 2 | `SQ7DK1DH2ZYF8RCV5MN0R7X8XW6M8HSN3RD5X5D6` | `SV7DK1DH2ZYF8RCV5MN0R7X8XW6M8HSN3RSZ5Q0C` |
-| 2-of-3 | `SR1Z8T9M68VG05VNCX68Z1D7NW5W6059R7MR9502Y` | `SW16GM3BC7VRVX2YMXJ8TXC7JCJDXHFVK6NYS7RPZ` |
-| 44 + ECDSA | `SQZB485ZY6XYVS4WPVJQDGMZNBK08339JY9X0B7T` | `SVZB485ZY6XYVS4WPVJQDGMZNBK08339JXXF2X7C` |
-| 44 + 65 | `SQ3T3S90NT5BXK3R733SWP4FPV0QHZNFDV1D0G8XA` | `SV3T3S90NT5BXK3R733SWP4FPV0QHZNFDV0820JA7` |
-| 44 + 65 + ECDSA | `SQA4G61B3MRE6VYZ73A98JRHEEG02WBJPRX82HM0` | `SVA4G61B3MRE6VYZ73A98JRHEEG02WBJPTTDQZ5G` |
-| 2-of-2 | `SR38H526A2ZAY0W5BCC0TP5HPY8JEDVVJ88KGWWJV` | `SW35WGS1B4WWG568B14K4XVCHAB8CKN4R3VATP7ZT` |
+| Member 0 | `SQ18FJXVR1SANRV9CSNVQJHHGZHS0Y8JRWQWFGBQR` | `SV18FJXVR1SANRV9CSNVQJHHGZHS0Y8JRWPVP30WP` |
+| Member 1 | `SQ246N1DZAEC16K3MX12JHY3VMTNRTAP1P62G2A88` | `SV246N1DZAEC16K3MX12JHY3VMTNRTAP1P52HS2XE` |
+| Member 2 | `SQ2SHDMEFMNSXB1E811M2NWT41CGNGQRNQ2M4F3N2` | `SV2SHDMEFMNSXB1E811M2NWT41CGNGQRNQ3KA152B` |
+| 2-of-3 | `SR3PMN3X330CD46375Z1ZV4DGQ0ZNMFKBNWBRQPNM` | `SW3KYX5805E2A4Q6G4977ZA0JSEHYAPKWXTMTBRK4` |
+| 44 + ECDSA | `SQNDGW64G63S8WVVZTNPN6TYJHY1WR6EFHRCBE7W` | `SVNDGW64G63S8WVVZTNPN6TYJHY1WR6EFHFFQANN` |
+| 44 + 65 | `SQ20RB9J239AX0M17HCP8DGEG8W3RQE7VX5R93B5` | `SV20RB9J239AX0M17HCP8DGEG8W3RQE7VWEYAVG3` |
+| 44 + 65 + ECDSA | `SQ3K6CQ23T2FRVYQNYXX1VRQPBGA79X99C5HXJ73B` | `SV3K6CQ23T2FRVYQNYXX1VRQPBGA79X99C4P6WQ25` |
+| 2-of-2 | `SR36T8J9G9QK6CNPFEPD95KRVZEG8QWNJTQX598PR` | `SWSTHSH0CZ5NFP4X4VZA21RQDB1VJ1S4731F6J28` |
 
 The network version in each member address changes the multisig policy
 hash.
 
 | Network | 2-of-3 signer | 2-of-2 signer |
 | ------- | ------------- | ------------- |
-| Mainnet | `7e8d268646e002eeace991f0b4f5e1786015383d` | `d11288ca17d5e070ab6301ab1636f224e6ef7242` |
-| Testnet | `4d0a0d6c3ef1be8bd4ec91aeb0f2649bd8bf7335` | `cbc8642b273902990b09264eed9152d0c9d4981e` |
+| Mainnet | `ed4a8fa31818d218672fc3fd91b0b83f5a3e6baf` | `cda449304de66656cf759a92cf1bfba08bf2b2d5` |
+| Testnet | `e7ee95002b84a25cd0224e7fa812cba3e55a7cee` | `33a8e62067cb57d89d26fea107176ac3b9072438` |
 
 ## Standard transactions
 
@@ -489,27 +531,36 @@ post-conditions and a memo of 34 zero bytes.
 
 | Origin | Signing member indices | `presign-sighash` | Signed transaction size (bytes) |
 | ------ | ---------------------- | ----------------- | ------------------------------: |
-| Member 0 | — | `b74d0c8099950905063ae16ebcad42a1a8724cb3b017b41f2215255036dadc0f` | 7,367 |
-| Member 1 | — | `332b797e2d8ef33ce51271b2ab928d40cb2d0190c085233866f1396d0c8a7979` | 5,198 |
-| 2-of-3 | 0 and 2 | `3eabdbf99a4f260997c4fcbbfaebe41930b3574a2a6bc9555c05fe7dd2b07261` | 12,611 |
-| 44 + ECDSA | — | `b9598ccb42e2cad46eadb874ae4f3b84eb4dc689773f669708f359cd4672ddc5` | 5,346 |
-| 44 + 65 | — | `87994c7de0b2f9b7c931aa9df5da309b82aa9c4815e1353b49130cfdae8a750d` | 12,422 |
-| 44 + 65 + ECDSA | — | `355075957586fd626480c80b89ea920a2702d41007570cb88bb044192ec47196` | 12,570 |
-| 2-of-2 | 0 and 1 | `24f3673a9a18d2fb8c2cfcb42c18fc8dc2854c3765c4214f07126112627adc82` | 12,717 |
+| Member 0 | — | `d689ba478a84e83df182398cec68e73da6cddae386892fa4110019edbce718ab` | 5,408 |
+| Member 1 | — | `8932b2fbb7ebd36f0e172e0711fe1c6e536298925ed841eac04634b4fb8a448f` | 3,879 |
+| 2-of-3 | 0 and 2 | `4690cc1d35839c1a67a35770433e1b30c9d6f3d0913d97cd3861d2f79aca14d6` | 9,334 |
+| 44 + ECDSA | — | `6844bbce2114190c4a2f4c272e19bbb89a85dbc12fa9a2d42e572534791cdc37` | 3,981 |
+| 44 + 65 | — | `c53fc303da0654ad59492b5941995b5cce0045b5b161e6122e10bb63aebd34c5` | 9,144 |
+| 44 + 65 + ECDSA | — | `229ef001c16169b9ad3a9bf7fd0c31977d19cca4b0926cac5dc92b19f0717112` | 9,246 |
+| 2-of-2 | 0 and 1 | `114b8958c608ecb4d0b8b5e29091f5a8fefffc0537953fda4953656ae08f9364` | 9,393 |
 
-The verifier MUST reject each of the following cases.
+The verifier MUST reject each of the following cases. For changes to
+a policy, recompute the outer policy length, signer and signing digest
+before signing the modified transaction.
 
 - Use an empty `AuthPolicy`, an ECDSA-only policy or a policy with
   both ML-DSA-44 keys from members 1 and 2.
+- In member 1's policy, replace `00 01 05 20` with `01 00 05 20`
+  (reversed identifier) or `00 01 20 05` (reversed length).
+- Change the length of member 1's key from `05 20` to `05 21` and
+  append a zero byte to the key.
+- Append `ff ff 00 01 00` to member 1's policy. The identifier
+  `0xffff` is unassigned in Phase 1.
+- In the 44 + 65 policy, place the `0x0002` key before the `0x0001` key,
+  even if the signatures follow the same order.
 - In the three-key transfer, omit a signature, duplicate a signature
   or swap two signatures.
 - Omit either signature from the hybrid entry in the 2-of-2 transfer.
 - Supply only the hybrid entry in the 2-of-2 transaction. Its two
   signatures satisfy just one member.
-- In the 2-of-3 policy, replace member 1 with its testnet address, sort
-  the addresses again and recompute the mainnet multisig address. Even
-  with valid signatures from both mainnet members, the policy contains
-  an address on the wrong network.
+- In the 2-of-3 policy, replace member 1 with its testnet address and
+  sort the addresses again. Even with valid signatures from both mainnet
+  members, the policy contains an address on the wrong network.
 
 # Open questions
 

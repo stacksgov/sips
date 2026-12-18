@@ -383,7 +383,7 @@ extra or invalid signature, even if other members meet the threshold.
 
 ## Clarity functions
 
-Clarity 8 adds five built-in functions and extends four [bitwise
+Clarity 8 adds five built-in functions and extends six [bitwise
 operations](#bitwise-operations-on-buffers) to accept buffers. The
 verification functions use the same ML-DSA implementation as
 [transaction verification](#signing-and-verification).
@@ -450,23 +450,35 @@ for the new individual addresses.
 
 ### Bitwise operations on buffers
 
-Cryptographic algorithms often combine byte strings with bitwise
-operations. Clarity 8 extends four [SIP-020] functions to operate on
-corresponding bytes of buffers.
+Cryptographic algorithms often use bitwise operations on byte strings.
+Clarity 8 extends the [SIP-020] functions to accept buffers. Integer
+calls are unchanged.
 
-| Function | Buffer arguments | Return type |
-| -------- | ---------------- | ----------- |
-| `bit-and`, `bit-or`, `bit-xor` | One or more | `(optional (buff N))` |
-| `bit-not` | One | `(buff N)` |
+| Function | Arguments | Return type |
+| -------- | --------- | ----------- |
+| `bit-and`, `bit-or`, `bit-xor` | One or more buffers | `(optional (buff N))` |
+| `bit-not` | One buffer | `(buff N)` |
+| `bit-shift-left`, `bit-shift-right` | One buffer, then a `uint` shift count in bits | `(buff N)` |
 
-`N` is the smallest declared maximum length among the inputs. The usual
-Clarity value size limits apply. Mixing buffers and integers in one call
-is a type error. Integer calls are unchanged.
+`N` is the smallest declared maximum length among the buffer arguments.
+The usual Clarity value size limits apply.
 
-- `bit-and`, `bit-or` and `bit-xor` return `(some result)` when all
-  buffers have the same actual length, including zero. If the lengths
-  differ, they MUST return `none`. They MUST NOT pad or truncate inputs.
+- `bit-and`, `bit-or` and `bit-xor` operate on corresponding bytes and
+  return `(some result)` when all buffers have the same actual length,
+  including zero. If the lengths differ, they MUST return `none`.
+  They MUST NOT pad or truncate inputs. Mixing buffers and integers
+  in these three functions is a type error.
 - `bit-not` flips every bit and preserves the buffer's length.
+
+Both shifts treat the buffer as one bit string, with the most significant
+bit of the first byte on the left. Bits move across byte boundaries.
+Shifts MUST preserve the buffer's length, discard bits that leave either
+end and fill vacated positions with zeros.
+
+The full shift count applies. A shift of zero leaves the buffer unchanged.
+A count greater than or equal to the buffer's actual length in bits MUST
+produce an all-zero buffer of the same length. Shifting an empty buffer
+always returns `0x`.
 
 ### Runtime cost
 
@@ -477,7 +489,8 @@ implementation will determine the constants.
 | --------- | ----------- |
 | ML-DSA verification | Length of `message` in bytes |
 | SHAKE | Length of `data` in bytes plus `output-length` |
-| Bitwise operations on buffers | Number of arguments and total input bytes, even when lengths differ |
+| `bit-and`, `bit-or`, `bit-xor` on buffers | Number of arguments and total input bytes, even when lengths differ |
+| `bit-not` and shifts on buffers | Length of the buffer in bytes |
 
 [FIPS 202]: https://doi.org/10.6028/NIST.FIPS.202
 [SIP-020]: ../sip-020/sip-020-bitwise-ops.md
@@ -709,6 +722,13 @@ NIST ACVP [`ML-DSA-sigVer-FIPS204`] vectors, passing each case's context.
 | `(bit-xor 0xff 0xffff)` | `none` |
 | `(bit-xor 0x 0x)` | `(some 0x)` |
 | `(bit-not 0xff00)` | `0x00ff` |
+| `(bit-shift-left 0x8183 u1)` | `0x0306` |
+| `(bit-shift-right 0x8183 u1)` | `0x40c1` |
+| `(bit-shift-left 0x1234 u8)` | `0x3400` |
+| `(bit-shift-right 0x1234 u0)` | `0x1234` |
+| `(bit-shift-left 0x1234 u16)` | `0x0000` |
+| `(bit-shift-right 0x1234 u129)` | `0x0000` |
+| `(bit-shift-left 0x u1)` | `0x` |
 
 [`ML-DSA-sigVer-FIPS204`]: https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-DSA-sigVer-FIPS204
 

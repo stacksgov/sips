@@ -383,9 +383,9 @@ extra or invalid signature, even if other members meet the threshold.
 
 ## Clarity functions
 
-Clarity 8 adds five built-in functions and extends six [bitwise
-operations](#bitwise-operations-on-buffers) to accept buffers. The
-verification functions use the same ML-DSA implementation as
+Clarity 8 adds ML-DSA verification, SHAKE and [bitwise operations on
+buffers](#bitwise-operations-on-buffers). The verification functions
+use the same ML-DSA implementation as
 [transaction verification](#signing-and-verification).
 
 | Function | Input | Output |
@@ -451,14 +451,15 @@ for the new individual addresses.
 ### Bitwise operations on buffers
 
 Cryptographic algorithms often use bitwise operations on byte strings.
-Clarity 8 extends the [SIP-020] functions to accept buffers. Integer
-calls are unchanged.
+Clarity 8 extends the six [SIP-020] functions to accept buffers and adds
+two rotation functions for buffers only. Integer calls are unchanged.
 
 | Function | Arguments | Return type |
 | -------- | --------- | ----------- |
 | `bit-and`, `bit-or`, `bit-xor` | One or more buffers | `(optional (buff N))` |
 | `bit-not` | One buffer | `(buff N)` |
 | `bit-shift-left`, `bit-shift-right` | One buffer, then a `uint` shift count in bits | `(buff N)` |
+| `bit-rotate-left`, `bit-rotate-right` | One buffer, then a `uint` rotation count in bits | `(buff N)` |
 
 `N` is the smallest declared maximum length among the buffer arguments.
 The usual Clarity value size limits apply.
@@ -470,15 +471,17 @@ The usual Clarity value size limits apply.
   in these three functions is a type error.
 - `bit-not` flips every bit and preserves the buffer's length.
 
-Both shifts treat the buffer as one bit string, with the most significant
-bit of the first byte on the left. Bits move across byte boundaries.
-Shifts MUST preserve the buffer's length, discard bits that leave either
-end and fill vacated positions with zeros.
+Shifts and rotations treat the buffer as one bit string, with the most
+significant bit of the first byte on the left. Bits move across byte
+boundaries. Both operations MUST preserve the buffer's length. A count
+of zero leaves the buffer unchanged. An empty buffer always yields `0x`.
 
-The full shift count applies. A shift of zero leaves the buffer unchanged.
-A count greater than or equal to the buffer's actual length in bits MUST
-produce an all-zero buffer of the same length. Shifting an empty buffer
-always returns `0x`.
+- **Shifts** discard bits that leave either end and fill vacated positions
+  with zeros. A count greater than or equal to the buffer's actual length
+  in bits MUST produce an all-zero buffer.
+- **Rotations** wrap bits that leave one end back into the opposite end.
+  For a nonempty buffer, the effective count is the `uint` argument modulo
+  the buffer's actual length in bits.
 
 ### Runtime cost
 
@@ -490,7 +493,7 @@ implementation will determine the constants.
 | ML-DSA verification | Length of `message` in bytes |
 | SHAKE | Length of `data` in bytes plus `output-length` |
 | `bit-and`, `bit-or`, `bit-xor` on buffers | Number of arguments and total input bytes, even when lengths differ |
-| `bit-not` and shifts on buffers | Length of the buffer in bytes |
+| `bit-not`, shifts and rotations on buffers | Length of the buffer in bytes |
 
 [FIPS 202]: https://doi.org/10.6028/NIST.FIPS.202
 [SIP-020]: ../sip-020/sip-020-bitwise-ops.md
@@ -543,7 +546,7 @@ activation, the [SIP-015] network checks in `is-standard`,
 in deployed contracts. Nodes must also recognize those versions when
 [admitting transactions to the mempool].
 
-Clarity 8 reserves the five new [function names](#clarity-functions)
+Clarity 8 reserves the seven new [function names](#clarity-functions)
 and enables [bitwise operations on buffers](#bitwise-operations-on-buffers).
 Earlier Clarity versions retain their existing function signatures.
 
@@ -729,6 +732,15 @@ NIST ACVP [`ML-DSA-sigVer-FIPS204`] vectors, passing each case's context.
 | `(bit-shift-left 0x1234 u16)` | `0x0000` |
 | `(bit-shift-right 0x1234 u129)` | `0x0000` |
 | `(bit-shift-left 0x u1)` | `0x` |
+| `(bit-rotate-left 0x8183 u1)` | `0x0307` |
+| `(bit-rotate-right 0x8183 u1)` | `0xc0c1` |
+| `(bit-rotate-left 0x1234 u0)` | `0x1234` |
+| `(bit-rotate-right 0x1234 u16)` | `0x1234` |
+| `(bit-rotate-right 0x123456 u129)` | `0x2b091a` |
+| `(bit-rotate-left 0x u1)` | `0x` |
+
+The type checker MUST reject `(bit-rotate-left u1 u2)` and
+`(bit-rotate-right 0xff 1)`. Rotations require a buffer and a `uint`.
 
 [`ML-DSA-sigVer-FIPS204`]: https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-DSA-sigVer-FIPS204
 

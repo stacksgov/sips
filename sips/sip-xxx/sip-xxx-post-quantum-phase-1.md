@@ -30,9 +30,9 @@ Phase 1 of the Stacks post-quantum update proposes the minimum changes
 needed to secure accounts without relying solely on ECDSA. It reserves
 derivation paths for post-quantum keys and introduces address hash modes
 for individual and multisig accounts. Both can receive assets before
-publishing their authorization policies. It also adds Clarity functions
-that verify ML-DSA signatures and compute SHAKE hashes, so contracts can
-check post-quantum signatures and derive the new addresses.
+publishing their authorization policies. Clarity contracts gain the
+ability to verify ML-DSA signatures, compute SHAKE hashes and perform
+bitwise operations on buffers.
 
 # Copyright
 
@@ -383,8 +383,10 @@ extra or invalid signature, even if other members meet the threshold.
 
 ## Clarity functions
 
-Clarity 8 adds five built-in functions. The verification functions use
-the same ML-DSA implementation as [transaction verification](#signing-and-verification).
+Clarity 8 adds five built-in functions and extends four [bitwise
+operations](#bitwise-operations-on-buffers) to accept buffers. The
+verification functions use the same ML-DSA implementation as
+[transaction verification](#signing-and-verification).
 
 | Function | Input | Output |
 | -------- | ----- | ------ |
@@ -446,15 +448,39 @@ with the [address version](#address-hash-modes). Together with
 `secp256k1-recover?` and `principal-of?` [pattern](#backwards-compatibility)
 for the new individual addresses.
 
+### Bitwise operations on buffers
+
+Cryptographic algorithms often combine byte strings with bitwise
+operations. Clarity 8 extends four [SIP-020] functions to operate on
+corresponding bytes of buffers.
+
+| Function | Buffer arguments | Return type |
+| -------- | ---------------- | ----------- |
+| `bit-and`, `bit-or`, `bit-xor` | One or more | `(optional (buff N))` |
+| `bit-not` | One | `(buff N)` |
+
+`N` is the smallest declared maximum length among the inputs. The usual
+Clarity value size limits apply. Mixing buffers and integers in one call
+is a type error. Integer calls are unchanged.
+
+- `bit-and`, `bit-or` and `bit-xor` return `(some result)` when all
+  buffers have the same actual length, including zero. If the lengths
+  differ, they MUST return `none`. They MUST NOT pad or truncate inputs.
+- `bit-not` flips every bit and preserves the buffer's length.
+
 ### Runtime cost
 
-Each function has its own cost function. For the verification functions
-the input is the length of `message` in bytes. For the SHAKE functions
-it is the length of `data` plus `output-length`. Both costs are linear.
-The constants are still open and will be set by benchmarking the
-reference implementation.
+Each operation has a linear runtime cost. Benchmarking the reference
+implementation will determine the constants.
+
+| Operation | Cost inputs |
+| --------- | ----------- |
+| ML-DSA verification | Length of `message` in bytes |
+| SHAKE | Length of `data` in bytes plus `output-length` |
+| Bitwise operations on buffers | Number of arguments and total input bytes, even when lengths differ |
 
 [FIPS 202]: https://doi.org/10.6028/NIST.FIPS.202
+[SIP-020]: ../sip-020/sip-020-bitwise-ops.md
 
 # Related Work
 
@@ -504,9 +530,9 @@ activation, the [SIP-015] network checks in `is-standard`,
 in deployed contracts. Nodes must also recognize those versions when
 [admitting transactions to the mempool].
 
-The five [Clarity function](#clarity-functions) names are reserved in
-contracts published with Clarity 8. Contracts published with earlier
-versions are unaffected.
+Clarity 8 reserves the five new [function names](#clarity-functions)
+and enables [bitwise operations on buffers](#bitwise-operations-on-buffers).
+Earlier Clarity versions retain their existing function signatures.
 
 [SIP-015]: ../sip-015/sip-015-network-upgrade.md
 [SIP-018]: ../sip-018/sip-018-signed-structured-data.md
@@ -676,6 +702,13 @@ NIST ACVP [`ML-DSA-sigVer-FIPS204`] vectors, passing each case's context.
 | `(shake128 0x u32)` | `0x7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26` |
 | `(shake256 0x616263 u32)` | `0x483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739` |
 | `(shake256 0x616263 u20)` | `0x483366601360a8771c6863080cc4114d8db44530` |
+| `(bit-and 0xff00 0x0ff0)` | `(some 0x0f00)` |
+| `(bit-or 0xff00 0x0ff0)` | `(some 0xfff0)` |
+| `(bit-xor 0xff00 0x0ff0)` | `(some 0xf0f0)` |
+| `(bit-xor 0xff 0x0f 0xf0)` | `(some 0x00)` |
+| `(bit-xor 0xff 0xffff)` | `none` |
+| `(bit-xor 0x 0x)` | `(some 0x)` |
+| `(bit-not 0xff00)` | `0x00ff` |
 
 [`ML-DSA-sigVer-FIPS204`]: https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-DSA-sigVer-FIPS204
 

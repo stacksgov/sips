@@ -725,19 +725,34 @@ NIST ACVP [`ML-DSA-sigVer-FIPS204`] vectors, passing each case's context.
 | `(bit-xor 0xff 0xffff)` | `none` |
 | `(bit-xor 0x 0x)` | `(some 0x)` |
 | `(bit-not 0xff00)` | `0x00ff` |
-| `(bit-shift-left 0x8183 u1)` | `0x0306` |
-| `(bit-shift-right 0x8183 u1)` | `0x40c1` |
-| `(bit-shift-left 0x1234 u8)` | `0x3400` |
-| `(bit-shift-right 0x1234 u0)` | `0x1234` |
-| `(bit-shift-left 0x1234 u16)` | `0x0000` |
-| `(bit-shift-right 0x1234 u129)` | `0x0000` |
-| `(bit-shift-left 0x u1)` | `0x` |
-| `(bit-rotate-left 0x8183 u1)` | `0x0307` |
-| `(bit-rotate-right 0x8183 u1)` | `0xc0c1` |
-| `(bit-rotate-left 0x1234 u0)` | `0x1234` |
-| `(bit-rotate-right 0x1234 u16)` | `0x1234` |
-| `(bit-rotate-right 0x123456 u129)` | `0x2b091a` |
-| `(bit-rotate-left 0x u1)` | `0x` |
+
+### Buffer shifts and rotations
+
+Use `0x808103` as the first argument in each row. The results MUST be
+the same when the buffer and count are passed through function parameters
+of types `(buff 4)` and `uint`. The buffer's actual width is 24 bits.
+
+| Count | `bit-shift-left` | `bit-shift-right` | `bit-rotate-left` | `bit-rotate-right` |
+| ----- | ---------------- | ----------------- | ----------------- | ------------------ |
+| `u0` | `0x808103` | `0x808103` | `0x808103` | `0x808103` |
+| `u1` | `0x010206` | `0x404081` | `0x010207` | `0xc04081` |
+| `u8` | `0x810300` | `0x008081` | `0x810380` | `0x038081` |
+| `u9` | `0x020600` | `0x004040` | `0x020701` | `0x81c040` |
+| `u23` | `0x800000` | `0x000001` | `0xc04081` | `0x010207` |
+| `u24` | `0x000000` | `0x000000` | `0x808103` | `0x808103` |
+| `u25` | `0x000000` | `0x000000` | `0x010207` | `0xc04081` |
+| `u129` | `0x000000` | `0x000000` | `0x020701` | `0x81c040` |
+| `u18446744073709551616` | `0x000000` | `0x000000` | `0x038081` | `0x810380` |
+
+The following columns give the buffer and count for inputs of 0, 1 and
+17 bytes.
+
+| Function | `0x u1` | `0x81 u7` | `0x0102030405060708090a0b0c0d0e0f1011 u128` |
+| -------- | ------- | --------- | ------------------------------------------- |
+| `bit-shift-left` | `0x` | `0x80` | `0x1100000000000000000000000000000000` |
+| `bit-shift-right` | `0x` | `0x01` | `0x0000000000000000000000000000000001` |
+| `bit-rotate-left` | `0x` | `0xc0` | `0x110102030405060708090a0b0c0d0e0f10` |
+| `bit-rotate-right` | `0x` | `0x03` | `0x02030405060708090a0b0c0d0e0f101101` |
 
 The type checker MUST reject `(bit-rotate-left u1 u2)` and
 `(bit-rotate-right 0xff 1)`. Rotations require a buffer and a `uint`.
